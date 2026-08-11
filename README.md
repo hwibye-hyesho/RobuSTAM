@@ -22,6 +22,35 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+## Makefile (자주 쓰는 명령 단축)
+
+긴 docker·실험 명령을 팀 전체가 같은 방식으로 실행하도록 `Makefile`에 모아뒀다.
+아래 문서의 원본 명령은 그대로 유효하며, Makefile은 그 위에 얹은 얇은 래퍼다.
+
+```bash
+make help
+```
+
+| 명령 | 하는 일 |
+| --- | --- |
+| `make mlflow-build` / `mlflow-up` / `mlflow-down` | MLflow 서버 이미지 빌드 · 기동 · 중지 |
+| `make mlflow-logs` / `mlflow-health` / `mlflow-smoke` | 로그 추적 · 헬스체크 · 더미 run 1건 기록 |
+| `make build-features [FEATURE_SET=M1]` | Feature Store 빌드 |
+| `make screen` | 콤보 스크리닝 + MLflow 기록 |
+| `make train [FOLD=1] [SEED=42] [TIMESTEPS=200000]` | PPO 학습 |
+| `make backtest [FOLD=1] [SPLIT=test]` | policy vs 벤치마크 백테스트 |
+| `make test` / `test-data` / `test-model` / `test-backtest` | 테스트 (`make test`는 CI와 동일) |
+
+변수는 `make <target> VAR=값`으로 덮어쓴다. 실행 파일이 `python3`면 `make PYTHON=python3 ...`.
+
+**전제**
+- `mlflow-*` 계열은 프로젝트 루트에 `.env`가 있어야 한다(`.env.example` 복사 후 팀 vault 값으로 채움).
+  Makefile은 존재 여부만 확인하고 **값을 읽거나 출력하지 않는다** — `docker compose`가 `env_file`로 직접 읽는다.
+- `FEATURE_SET`(M0~M3)은 현재 `build-features`에만 연결돼 있다. `train`·`backtest`는 config의
+  `active_combo`를 따르며, `FEATURE_SET`을 넘기면 조용히 무시하지 않고 **에러로 중단**한다.
+- **Windows에는 `make`가 기본 제공되지 않는다.** WSL 또는 Git Bash + `choco install make`로 실행할 것
+  (레시피는 POSIX sh 기준).
+
 ## 데이터 수집
 
 config(`config/config.yaml`)에 정의된 기간·자산으로 원시 일봉을 수집한다.
@@ -50,29 +79,40 @@ docker run --rm -v "$PWD/data:/app/data" robustam-pipeline src.data.collect
 docker run --rm -v "$PWD/data:/app/data" robustam-pipeline src.data.build
 ```
 
-## Docker Compose 실행 (API + nginx HTTPS)
+## Docker Compose 실행 (로컬 개발)
+
+### FastAPI 추론 서버 (`fastapi`)
 
 FastAPI 추론 서버(현재는 헬스체크 placeholder, `src/api/` — 도현 실제 코드로 교체 예정)를
-nginx 리버스 프록시 뒤에서 self-signed HTTPS로 띄운다.
+로컬에서 띄운다.
 
 ```bash
-# 1) self-signed 인증서 생성 (최초 1회, git에 커밋되지 않음)
-bash docker/nginx/generate_cert.sh
-
-# 2) 빌드 후 실행
-docker compose up --build
+docker compose up --build fastapi
 ```
 
-- FastAPI: `http://localhost:8000` (컨테이너 간 통신·직접 디버깅용)
-- nginx(HTTPS): `https://localhost` → `/health` 호출 시 `{"status": "ok"}` 응답 확인
+- FastAPI: `http://localhost:8000/health` → `{"status": "ok"}` 응답 확인
+
+프로덕션 배포는 Render Blueprint(`render.yaml`)로 대체됨 — nginx self-signed HTTPS,
+Cloudflare Tunnel 방식은 더 이상 쓰지 않음 (Render가 HTTPS/도메인 자동 처리).
+
+### MLflow 트래킹 서버 (`mlflow`)
+
+팀 공용 Render Postgres에 붙는 로컬 MLflow 서버. 팀원 각자 로컬에서 이 서비스를 띄우면
+동일한 DB를 공유하므로 서로 experiment·run을 볼 수 있다.
+
+**사전 준비**: `.env.example`을 `.env`로 복사한 뒤 팀 vault에서 받은 `DATABASE_URL`·
+`AWS_*`·`S3_BUCKET` 값을 채운다. `DATABASE_URL`을 비우면 컨테이너가 SQLite로
+조용히 폴백되어 팀 공용 DB에 안 붙으니 주의.
 
 ```bash
-curl -k https://localhost/health
+docker compose up --build -d mlflow
 ```
 
-`-k`(또는 브라우저에서 "안전하지 않음" 경고 무시)가 필요한 이유: self-signed 인증서라
-공인 CA가 서명하지 않았기 때문이다. 로컬 개발 환경에서는 정상이며, 실제 배포 시에는
-공인 인증서(Let's Encrypt 등)로 교체해야 한다.
+- MLflow UI: `http://localhost:5000`
+- 학습 스크립트에서: `MLFLOW_TRACKING_URI=http://localhost:5000`
+
+Render 위에 상시 배포된 MLflow 웹 서비스는 Free 512MB OOM으로 접었고(관련 논의는
+PR #66 참조), 팀 공용 저장 계층(Postgres·S3)만 재활용한다.
 
 ## S3 업로드 (선택 — 클라우드 공유)
 
@@ -83,8 +123,10 @@ Feature Store를 S3에 올려 팀·서비스가 공유한다. `config.data.s3_bu
 S3_BUCKET=my-bucket S3_PREFIX=robustam python -m src.data.s3_sync
 ```
 
-> 매일 자동 실행: `.github/workflows/daily.yml`(KST 07:00 cron) → collect→build→(설정 시)S3 업로드.
-> 실제 S3 연결은 AWS role(`vars.AWS_ROLE_ARN`)·버킷(`vars.S3_BUCKET`) 설정 후 활성.
+> 매일 자동 실행: `.github/workflows/daily.yml`(KST 07:00 cron) →
+> collect→build→policy.zip 수신→precompute→백테스트 리포트→S3 업로드.
+> **S3 연결 활성 완료**(2026-07-19 실연결 검증) — 버킷 `robustam-teamkimfour`, 인증은 GitHub
+> OIDC(`vars.AWS_ROLE_ARN`)라 액세스 키가 필요 없다. 상세는 `docs/data_pipeline.md` §7·§8-2.
 
 ## 백테스트 결과 S3 저장
 
@@ -111,6 +153,28 @@ cp .env.example .env
 
 `.env`는 `.gitignore` 처리되어 있어 커밋되지 않는다. 배포 환경(EC2/ECS 등)에서는 `.env` 없이
 IAM Role을 쓰는 게 더 안전하다 — 그 경우 `.env` 값은 무시되고 Role 자격증명이 자동 적용된다.
+
+## 프론트엔드 (Next.js 대시보드)
+
+라우트 구조: [docs/frontend.md](docs/frontend.md)
+
+```bash
+cd frontend
+npm install
+cp .env.example .env.local     # NEXT_PUBLIC_API_BASE_URL 확인 (기본 http://localhost:8000)
+npm run dev                    # http://localhost:3000
+```
+
+- `/` — 랜딩 (Backtest / Inference / Docs)
+- `/inference` — FastAPI `/inference/latest` 실시간 조회 (배치 미준비 시 503 안내 표시)
+- `/backtest` — 성과곡선·Drawdown·벤치마크 비교. `frontend/public/backtest.json`이 있으면 실데이터, 없으면 mock으로 자동 fallback(뱃지로 상태 표시). 생성: `python -m src.backtest.export` ([docs/backtest_engine.md §4-4](docs/backtest_engine.md))
+  - **Vercel 배포**에서는 `npm run prebuild`가 `BACKTEST_JSON_URL`에서 다운로드해 `public/`에 배치한다. 미설정 시 자동 skip → mock으로 배포된다(빌드 실패 없음). 백엔드가 S3에 올리려면 `python -m src.backtest.export --upload-s3`.
+
+FastAPI를 함께 띄우려면:
+
+```bash
+uvicorn src.api.main:app --reload
+```
 
 ## 테스트
 

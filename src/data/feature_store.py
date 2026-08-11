@@ -61,7 +61,7 @@ def load_features(out_dir: str, fold_id: int, split: str) -> pd.DataFrame:
 
 # ── SQLite 메타DB ──
 def init_meta_db(db_path: str) -> None:
-    """메타DB 스키마를 생성한다(존재하면 무시)."""
+    """메타DB 스키마를 생성한다(존재하면 무시). 기존 DB는 신규 컬럼을 마이그레이션한다."""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.executescript(
@@ -72,7 +72,8 @@ def init_meta_db(db_path: str) -> None:
                 config_hash TEXT,
                 window_w INTEGER,
                 state_dim INTEGER,
-                asset_order TEXT
+                asset_order TEXT,
+                combo TEXT
             );
             CREATE TABLE IF NOT EXISTS folds (
                 run_id TEXT, fold_id INTEGER, mode TEXT,
@@ -93,6 +94,11 @@ def init_meta_db(db_path: str) -> None:
             );
             """
         )
+        # 마이그레이션: 콤보 시스템 이전(v0.19 이하)에 만들어진 meta.sqlite는 CREATE TABLE
+        # IF NOT EXISTS로는 새 combo 컬럼을 못 받는다 — 있으면 스킵, 없으면 추가한다.
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+        if "combo" not in cols:
+            conn.execute("ALTER TABLE runs ADD COLUMN combo TEXT")
 
 
 def write_run(
@@ -103,12 +109,18 @@ def write_run(
     window_w: int,
     state_dim: int,
     asset_order: list[str],
+    combo: str | None = None,
 ) -> None:
-    """run 메타(설정 스냅샷)를 기록한다."""
+    """run 메타(설정 스냅샷)를 기록한다.
+
+    combo: 이 run을 만든 피처 콤보 이름(M0~M3 등, 감사용). 콤보별로 meta.sqlite 자체가
+    분리되므로(config_loader.get_meta_db) 필수는 아니지만, 어느 콤보의 빌드였는지 한눈에
+    보이도록 남긴다. 생략(None)해도 기존 호출부는 그대로 동작한다.
+    """
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?)",
-            (run_id, created_at, config_hash, window_w, state_dim, json.dumps(asset_order)),
+            "INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?)",
+            (run_id, created_at, config_hash, window_w, state_dim, json.dumps(asset_order), combo),
         )
 
 
@@ -155,6 +167,32 @@ def read_folds(db_path: str, run_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def latest_run_id_for_fold(db_path: str, fold_id: int) -> str | None:
+    """해당 fold를 가장 최근에 빌드한 build run_id를 반환한다(없으면 None).
+
+    Parquet 파티션(`fold=<id>/split=...`)은 build()를 다시 돌릴 때마다 최신 run이
+    덮어쓰므로, 디스크의 그 fold 데이터는 항상 **가장 최근 build**의 산출물이다. 학습
+    provenance(어느 정규화 통계로 정규화됐나)는 그 최신 run_id를 가리켜야 하므로,
+    folds×runs를 조인해 `runs.created_at` 최신 행의 run_id를 고른다.
+
+    메타DB나 테이블이 아직 없으면(빌드 전) None을 돌려준다 — 학습이 이를 provenance
+    미상으로 처리할 수 있게 한다.
+    """
+    if not Path(db_path).is_file():
+        return None
+    with sqlite3.connect(db_path) as conn:
+        try:
+            row = conn.execute(
+                "SELECT f.run_id FROM folds f JOIN runs r ON f.run_id = r.run_id "
+                "WHERE f.fold_id=? ORDER BY r.created_at DESC, f.run_id DESC LIMIT 1",
+                (fold_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            # folds/runs 테이블이 아직 생성되지 않은 경우(init 전) → provenance 미상.
+            return None
+    return row[0] if row else None
+
+
 def write_scaler_stats(
     db_path: str, run_id: str, fold_id: int, rows: list[tuple[str, float, float]]
 ) -> None:
@@ -164,6 +202,36 @@ def write_scaler_stats(
             "INSERT OR REPLACE INTO scaler_stats VALUES (?,?,?,?,?)",
             [(run_id, fold_id, name, float(mean), float(std)) for name, mean, std in rows],
         )
+
+
+def latest_run_id_for_config(db_path: str, config_hash: str) -> str | None:
+    """해당 `config_hash`로 만들어진 build run 중 가장 최근 run_id를 반환한다(없으면 None).
+
+    `config.inference.scaler_run_id`를 비워둔 채로 배포할 때 쓰는 해석기다. build run_id는
+    타임스탬프를 포함해 머신 간 재현이 불가능하지만, **같은 config로 재빌드하면 정규화 통계는
+    사실상 동일**하다(실측: 182개 중 최대 상대오차 7.4e-4 — 조정가 반올림 노이즈 수준).
+    따라서 통계 파일을 옮기는 대신 각자 build해서 자기 run을 쓰면 된다.
+
+    `config_hash`로 좁히는 이유: 그냥 "최신 run"을 쓰면 `window`·자산구성이 다른 빌드의
+    통계를 조용히 집어 차원·의미가 어긋날 수 있다. 해시가 같아야 최소한 State 규격이 같다.
+
+    `config_hash`는 `assets·window·features·normalize·split`을 해싱한다 — 즉 **통계 값을
+    바꾸는 설정이 모두 포함**되므로, 지표 파라미터나 fold 경계를 바꾼 build는 해시가 달라져
+    자동 선택에서 자연히 걸러진다(그 경우 "build run이 없습니다"로 크게 실패한다).
+    엄밀한 감사 추적이 필요하면 여전히 `scaler_run_id`를 명시해 고정하면 된다.
+    """
+    if not Path(db_path).is_file():
+        return None
+    with sqlite3.connect(db_path) as conn:
+        try:
+            row = conn.execute(
+                "SELECT run_id FROM runs WHERE config_hash=? "
+                "ORDER BY created_at DESC, run_id DESC LIMIT 1",
+                (config_hash,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+    return row[0] if row else None
 
 
 def read_scaler_stats(db_path: str, run_id: str, fold_id: int) -> dict[str, tuple[float, float]]:
@@ -198,11 +266,37 @@ def load_targets(out_dir: str, fold_id: int, split: str) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
+# 해시 대상 — **산출되는 State·정규화 통계를 바꾸는** config 섹션만 포함한다.
+# 여기 빠진 항목이 바뀌면 해시가 그대로라, 자동 run 해석이 비호환 build를 조용히 고른다.
+_HASH_KEYS = ("assets", "window", "features", "normalize", "split")
+
+
 def config_hash(cfg: dict) -> str:
-    """config의 핵심값 해시 — 차원·자산순서 변경을 탐지(저장 데이터와 코드 정합성)."""
+    """build 산출물의 **호환성 지문**. 같은 해시 = 같은 규격·같은 통계 정의.
+
+    쓰임새가 두 가지다.
+      ① `build.py`의 `run_id` 접두어 — 어떤 설정으로 만든 데이터인지 감사.
+      ② `latest_run_id_for_config`의 **자동 run 해석 필터** — `inference.scaler_run_id`를
+         비웠을 때 "이 build를 써도 되는가"를 판정하는 **유일한 안전장치**(이슈 #33·PR #36).
+
+    ②가 생기면서 해시 범위가 곧 안전성이 됐다. 그래서 통계 값을 바꾸는 설정을 모두 넣는다.
+      - `features` — 지표 파라미터(RSI 길이·MACD·bbands 등)가 바뀌면 지표 값 자체가 달라진다.
+      - `normalize` — scope·eps가 바뀌면 μ/σ의 정의가 달라진다.
+      - `split` — anchor·test_blocks·embargo가 바뀌면 **fold train 구간**이 달라져 통계가 달라진다.
+
+    반대로 아래는 **일부러 제외**한다(통계를 바꾸지 않는데 해시만 흔들려 불필요한 재빌드를 부른다).
+      - `data.start`/`end` — fold 경계는 anchor·test_blocks로 정해지고 신규 데이터는 뒤에만
+        붙으므로, 기간을 늘려도 각 fold의 train 구간·통계는 그대로다.
+      - `transaction_cost` — 환경·보상의 값이지 데이터 산출물과 무관하다.
+      - `inference`·`model` — 소비 측 설정이라 build 산출물에 영향이 없다.
+
+    호환성 메모: 해시 범위를 넓히면 **이전 run_id는 더 이상 매칭되지 않는다**. 명시적으로
+    고정한 `scaler_run_id`는 그대로 동작하고, 자동 해석은 재빌드 후 새 run을 집는다
+    (못 찾으면 "build run이 없습니다"로 조용히가 아니라 크게 실패한다).
+    """
     import hashlib
 
     key = json.dumps(
-        {"assets": cfg.get("assets"), "window": cfg.get("window")}, sort_keys=True
+        {k: cfg.get(k) for k in _HASH_KEYS}, sort_keys=True, default=str
     )
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]

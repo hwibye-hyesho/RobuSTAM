@@ -7,7 +7,10 @@
 assets: ["SPY", "EWY", "TLT", "GLD", "SHV"]
 
 # ── State 차원 산출용 핵심 하이퍼파라미터 ──
-window: 30              # W — 로그수익률 history 윈도우. state_dim = (5×W)+37 → 187 (하드코딩 금지)
+# state_dim = (A×W) + (K_asset×A) + K_market + A. A=자산수, W·K는 아래에서 온다.
+# 카논(K_asset=6, K_market=2)에서 W=30 → 187. 지표 셋이 바뀌면 아래 features 리스트
+# 길이만 조정하면 config_loader.get_state_dim이 자동 반영한다(D=166/171/172 등).
+window: 30              # W — 로그수익률 history 윈도우. 하드코딩 금지
 
 # ── 거래비용 (env·backtest 공용) ──
 transaction_cost: 0.001  # 편도 0.1% (CLAUDE.md §2 확정값)
@@ -17,6 +20,8 @@ data:
   start: "2009-10-01"    # 2010 목표구간의 지표 warm-up을 위해 약 60거래일 앞당겨 다운로드
   end: "2025-12-31"
   warmup_buffer_days: 60
+  min_rows: 1000         # 수집 품질 게이트 — 이보다 적으면 수집 사고로 보고 실패시킨다
+                         # (전체 기간 기대 약 4,087행. CI 레이트리밋 시 0행이 오는 사고 방지)
   raw_dir: "data/raw"
   feature_store_dir: "data/feature_store"
   meta_db: "data/feature_store/meta.sqlite"
@@ -24,8 +29,35 @@ data:
   s3_prefix: "robustam"    # S3 키 접두어
   precompute_path: "data/precompute/latest.json"  # 익일 추천 비중 (민지 precompute 생성 → 도현 API 소비, docs/data_pipeline.md §8)
 
-# ── 피처 정의 (2주차 구현 — 이번 주엔 명세만 기록) ──
-# 자산별 6개 + 시장공통 2개. 순서는 docs/state_spec.md 인덱스맵과 일치해야 함.
+# ── 피처 콤보 (3주차: M0~M3 스크리닝 실험용, 이슈 #34 후속) ──
+# 콤보별 자산지표·시장지표 목록. active_combo가 가리키는 콤보가 features.asset/market에
+# 반영되어 실제로 소비된다(config_loader.resolve_combo). full = 기존 카논 6+2(하위호환).
+#   민지 대리모델 스크리닝(docs/feature_candidates.md): EBR 단독(M0)이 GBM R² 유일 양수,
+#   M1~M3는 RSI_28·Drawdown 국면신호를 단계적으로 추가한 조합. 실제 RL 학습·비교는 후속.
+feature_combos:
+  full:
+    asset: ["MA_Cross_5_20", "RSI_14", "MACD_Hist", "Rolling_Vol_20", "Bollinger_Band_Width", "ROC_10"]
+    market: ["Equity_Bond_Ratio", "Gold_Vol_Ratio"]
+  M0:
+    asset: []
+    market: ["Equity_Bond_Ratio"]
+  M1:
+    asset: ["MACD_Hist", "Rolling_Vol_20"]
+    market: ["Equity_Bond_Ratio"]
+  M2:
+    asset: ["MACD_Hist", "Rolling_Vol_20", "RSI_28"]
+    market: ["Equity_Bond_Ratio"]
+  M3:
+    asset: ["MACD_Hist", "Rolling_Vol_20", "RSI_28"]
+    market: ["Equity_Bond_Ratio", "Drawdown"]
+
+# 기본 콤보 — full 유지 (env/train.py/daily.yml이 187차원을 그대로 기대하므로 임의 변경 금지).
+# M0~M3는 python -m src.data.build --combo <name>으로 별도 Feature Store를 병행 생성한다.
+active_combo: "full"
+
+# ── 피처 정의 (2주차 구현) ──
+# active_combo=full일 때 소비되는 기본값(카논 6+2). 순서는 docs/state_spec.md 인덱스맵과 일치해야 함.
+# 다른 콤보(M0~M3)를 빌드할 때는 build(combo=...)가 feature_combos에서 이 값을 덮어써 넘긴다.
 features:
   asset:
     ["MA_Cross_5_20", "RSI_14", "MACD_Hist", "Rolling_Vol_20", "Bollinger_Band_Width", "ROC_10"]
@@ -35,6 +67,7 @@ features:
     sma_fast: 5
     sma_slow: 20
     rsi_length: 14
+    rsi_28_length: 28      # RSI_28(M2·M3) — RSI_14와 별도 길이 파라미터
     macd: [12, 26, 9]      # [fast, slow, signal]
     vol_window: 20
     bbands: [20, 2]        # [length, std]
@@ -42,6 +75,9 @@ features:
     annualize_vol: false
     ebr_ma_window: 20      # Equity_Bond_Ratio: SPY/TLT 비율의 이동평균 창
     gvr_long_window: 60    # Gold_Vol_Ratio: 장기 변동성 창(단기는 vol_window)
+    drawdown_lookback: 60  # Drawdown(M3, SPY 단일값): 최근 N일 고점 대비 낙폭.
+                           # 확정값(민지, 2026-08-09) — 252일 대안도 검토했으나 60일로 결정.
+                           # 향후 재검토 시 이 값만 바꾸고 재빌드하면 된다(코드 변경 불필요).
 
 # ── walk-forward 분할 (Expanding 방식 — 구현은 2주차) ──
 # train을 2010부터 누적, test 블록을 2년 단위로 전진. fold마다 정규화 통계를 재fit한다.
@@ -76,16 +112,43 @@ model:
   total_timesteps: 200000
   seed: 42
   action_bound: 10.0                   # SB3용 유한 bound (env 자체는 -inf~+inf 로짓, train.py가 래핑)
+  # λ — 학습 보상에만 거는 거래비용 가중치 (이슈 #34 개선안 A, 보상 셰이핑).
+  # R_train = log_return − λ·c·turnover 로 과매매를 더 세게 벌한다. 1.0 = 셰이핑 없음(기본).
+  # ⚠️ 평가(train.py evaluate)·백테스트(src/backtest)는 이 값을 쓰지 않는다 — 성과는 항상
+  #    실비용 transaction_cost(편도 0.1%, CLAUDE.md §2)로만 측정한다.
+  train_cost_multiplier: 1.0
+  # κ — 위험조정 페널티 계수 (이슈 #34 개선안 D, 위험조정 보상).
+  # R_train = log_return − λ·c·turnover − κ·σ_recent 로 흔들리는 경로를 벌한다.
+  # σ_recent는 최근 실현 포트폴리오 로그수익률의 표준편차(env가 vol_penalty_window로 롤링 계산).
+  # 0.0 = 페널티 없음(기본). λ와 마찬가지로 학습 전용이라 평가·백테스트는 κ=0으로 측정 축을 유지한다.
+  vol_penalty_coef: 0.0
+  vol_penalty_window: 20                # σ_recent 롤링 윈도우 길이(스텝). 2 이상.
   mlflow_tracking_uri: "mlruns"        # 로컬 파일 스토어 (CLAUDE.md 스택: MLflow)
   mlflow_experiment: "robustam-ppo"
+  # 피처 콤보 스크리닝(src/data/screen_combos.py) 전용 experiment — RL 학습 run과 섞이면
+  # MLflow UI에서 구분이 안 되고 향후 다른 지표로 조회할 때 걸릴 수 있어 분리한다(PR #69 리뷰).
+  mlflow_screening_experiment: "robustam-screening"
   model_dir: "mlruns/models"           # 학습된 policy.zip 저장 위치
 
 # ── 추론(precompute) — src/inference/precompute.py ──
 # 배포할 policy와, 그 policy가 학습된 build 통계(정규화 재현용)를 가리킨다.
 # 도현 provenance(train.py가 기록하는 build run_id/fold_id)와 값이 일치해야
 # 추론 시 학습과 동일한 z-score가 룩어헤드 없이 재현된다(docs/data_pipeline.md §8).
+#
+# ⚠️ 아래 값은 **배선 검증(wiring test) 전용**이며 성능이 검증되지 않았다.
+#    RunPod 실학습 12회(fold 3 x seed 2 x timesteps 2종) 중 valid 샤프 최고값이지만
+#    그 값이 -0.13으로 **음수**다 — 과매매로 거래비용이 수익을 잠식한다(이슈 #34).
+#    precompute → API 배선이 도는지 확인하는 용도로만 쓰고, 실제 투자 판단 근거로
+#    삼지 않는다. 성능 개선 후 재선정 필요.
+#
+# ⚠️ policy.zip은 학습 머신에서 반출해야 한다(gitignore 대상, 이슈 #33).
+#    반면 meta.sqlite는 옮길 필요가 없다 — scaler_run_id를 비워두면 각자 build한
+#    최신 run(같은 config_hash)을 자동으로 쓴다. 자세한 근거는 docs/data_pipeline.md §8-1.
 inference:
-  model_path: ""                 # 배포 policy.zip 경로 (도현이 확정 후 채움; 비면 모델 로드 불가)
-  scaler_run_id: ""              # 그 policy가 학습된 build run_id (meta.sqlite scaler_stats 조회 키)
-  scaler_fold_id: 0              # 그 policy가 학습된 fold_id
-  model_version: "ppo-fold0-v1"  # latest.json에 기록되는 버전 태그
+  # 선택 근거: python -m src.models.select (valid_sharpe 기준, 12개 run 중 최고)
+  model_path: "mlruns/models/ppo_fold1_b461a86027e2-20260718102003_50db7bc4c4a541bb843c6d58d190bee5.zip"
+  # 비워두면 현재 config_hash의 최신 build run을 자동 선택한다(권장 — 머신마다 run_id가 달라짐).
+  # 감사 추적을 위해 특정 build에 고정하려면 그 run_id를 명시한다.
+  scaler_run_id: ""
+  scaler_fold_id: 1                             # 배포 policy가 학습된 fold (1부터 — splits.py)
+  model_version: "ppo-fold1-50db7bc4"           # latest.json에 기록되는 버전 태그

@@ -13,8 +13,9 @@ Feature Store의 특정 fold train split을 PortfolioEnv에 태워 Stable-Baseli
 따라오지 않게 하기 위함.
 
 실행:
-    python -m src.models.train                              # config 기본 fold·timesteps
+    python -m src.models.train                              # config 기본 fold·timesteps·seed
     python -m src.models.train --fold-id 1 --total-timesteps 500000
+    python -m src.models.train --fold-id 1 --seed 7         # 같은 fold의 배포 후보 추가
 """
 
 from __future__ import annotations
@@ -64,42 +65,80 @@ def _to_tracking_uri(value: str) -> str:
     return Path(value).resolve().as_uri()
 
 
-def load_fold_env(cfg: dict, fold_id: int, split: str = "train") -> gym.Env:
+def load_fold_env(
+    cfg: dict,
+    fold_id: int,
+    split: str = "train",
+    cost_multiplier: float = 1.0,
+    vol_penalty_coef: float = 0.0,
+) -> gym.Env:
     """지정 fold/split의 Feature Store 데이터를 읽어 PortfolioEnv를 만든다.
 
     SB3와 바로 호환되도록 `_BoundedActionWrapper`로 감싸 반환한다(action_bound는
     config `model.action_bound`, 기본 10).
+
+    `cost_multiplier`(λ, 개선안 A)와 `vol_penalty_coef`(κ, 개선안 D)는 모두 학습 보상에만
+    거는 셰이핑 장치라 **train split에만** 넘긴다. 기본값(1.0·0.0)이라 평가·백테스트
+    호출부는 실비용 그대로·페널티 없이 벤치마크와 같은 자로 측정된다.
     """
     out_dir = cfg["data"]["feature_store_dir"]
     state_df = fs.load_features(out_dir, fold_id, split)
     targets_df = fs.load_targets(out_dir, fold_id, split)
-    env = PortfolioEnv(state_df, targets_df, cfg)
+    env = PortfolioEnv(
+        state_df,
+        targets_df,
+        cfg,
+        cost_multiplier=cost_multiplier,
+        vol_penalty_coef=vol_penalty_coef,
+    )
     bound = float(cfg.get("model", {}).get("action_bound", 10.0))
     return _BoundedActionWrapper(env, bound=bound)
+
+
+TRADING_DAYS_PER_YEAR = 252  # 일봉 → 연율화 상수 (docs/state_spec.md·CLAUDE.md 데일리 리밸런싱)
+
+
+def _annualized_sharpe(rewards: list[float]) -> float:
+    """스텝별 net 로그보상 시계열의 연율화 Sharpe proxy = mean/std × √252.
+
+    무위험수익률 0 가정(보상 자체가 비용 차감 로그수익). 스텝이 2개 미만이거나
+    표준편차가 0이면 위험조정을 정의할 수 없어 0.0을 반환한다. 배포 policy 선택
+    (src/models/select.py)의 기본 지표로, 단순 누적수익 대신 위험조정수익을 본다는
+    프로젝트 철학(CLAUDE.md §1 샤프 극대화)을 따른다. 정식 성과검증은 여전히 찬휘
+    백테스트 엔진 몫이며, 여기 값은 후보 policy 간 방향성 선별용 근사다.
+    """
+    if len(rewards) < 2:
+        return 0.0
+    arr = np.asarray(rewards, dtype=np.float64)
+    std = float(arr.std(ddof=1))
+    if std == 0.0:
+        return 0.0
+    return float(arr.mean() / std * np.sqrt(TRADING_DAYS_PER_YEAR))
 
 
 def evaluate(model, cfg: dict, fold_id: int, split: str = "valid") -> dict:
     """정책을 결정적으로 1 에피소드 굴려 요약 지표를 낸다.
 
     학습 중 조기 확인용이며, 정식 성과 검증은 찬휘 백테스트 엔진(docs/backtest_engine.md)이
-    맡는다 — 여기서는 같은 reward 계산을 재사용해 방향성만 빠르게 본다.
+    맡는다 — 여기서는 같은 reward 계산을 재사용해 방향성만 빠르게 본다. `{split}_sharpe`는
+    배포 policy 선택(select.py)의 기본 지표다.
     """
     env = load_fold_env(cfg, fold_id, split)
     obs, _ = env.reset()
-    total_reward = 0.0
+    rewards: list[float] = []  # 스텝별 net 로그보상 R_t (Sharpe 산출용 시계열)
     total_cost = 0.0
     total_turnover = 0.0
-    n_steps = 0
     terminated = truncated = False
     while not (terminated or truncated):
         action, _ = model.predict(obs, deterministic=True)
         obs, reward, terminated, truncated, info = env.step(action)
-        total_reward += float(reward)
+        rewards.append(float(reward))
         total_cost += float(info["cost"])
         total_turnover += float(info["turnover"])
-        n_steps += 1
+    n_steps = len(rewards)
     return {
-        f"{split}_total_log_return": total_reward,
+        f"{split}_total_log_return": float(sum(rewards)),
+        f"{split}_sharpe": _annualized_sharpe(rewards),
         f"{split}_total_txn_cost": total_cost,
         f"{split}_avg_turnover": total_turnover / max(n_steps, 1),
         f"{split}_n_steps": float(n_steps),
@@ -110,6 +149,7 @@ def train(
     config_path: str = "config/config.yaml",
     fold_id: int | None = None,
     total_timesteps: int | None = None,
+    seed: int | None = None,
 ) -> dict:
     """PPO를 학습하고 MLflow에 기록한다. {run_id, model_path, ...평가지표} 반환."""
     # mlflow-skinny 3.14+에서 순수 파일 트래킹 스토어("mlruns/")가 기본 비활성(유지보수
@@ -132,10 +172,32 @@ def train(
     total_timesteps = (
         total_timesteps if total_timesteps is not None else int(model_cfg.get("total_timesteps", 200_000))
     )
-    seed = int(model_cfg.get("seed", 42))
+    # seed는 fold와 함께 배포 후보를 늘리는 축이다 — 같은 fold를 seed만 바꿔 여러 번 학습해
+    # select.py가 valid 지표로 고를 후보 풀을 만든다(docs/model_training.md §6).
+    seed = seed if seed is not None else int(model_cfg.get("seed", 42))
     policy = model_cfg.get("policy", "MlpPolicy")
 
-    env = load_fold_env(cfg, fold_id, "train")
+    # 개선안 A(보상 셰이핑, 이슈 #34): 학습 보상의 거래비용만 λ배로 키워 과매매를 벌한다.
+    # 평가(evaluate)·백테스트는 λ를 받지 않으므로 실비용 0.1% 축을 그대로 유지한다.
+    cost_multiplier = float(model_cfg.get("train_cost_multiplier", 1.0))
+    # 개선안 D(위험조정 보상, 이슈 #34): 최근 변동성 σ_recent에 κ를 걸어 흔들리는 경로를 벌한다.
+    # λ와 마찬가지로 학습 전용 — 평가·백테스트는 κ=0으로 성과 측정 축을 유지한다.
+    vol_penalty_coef = float(model_cfg.get("vol_penalty_coef", 0.0))
+
+    env = load_fold_env(
+        cfg,
+        fold_id,
+        "train",
+        cost_multiplier=cost_multiplier,
+        vol_penalty_coef=vol_penalty_coef,
+    )
+
+    # 학습에 쓰는 Feature Store fold를 만든 build run_id를 provenance로 확보한다(이슈 #27).
+    # 이 값이 있어야 추론(precompute)이 config.inference.scaler_run_id로 동일 정규화 통계를
+    # 재현할 수 있다. 미상(빌드 전 등)이면 "nofs"로 남겨 나중에 추적 불가함을 드러낸다.
+    meta_db = cfg.get("data", {}).get("meta_db")
+    fs_run_id = fs.latest_run_id_for_fold(meta_db, fold_id) if meta_db else None
+    fs_tag = fs_run_id or "nofs"
 
     mlflow.set_tracking_uri(_to_tracking_uri(model_cfg.get("mlflow_tracking_uri", "mlruns")))
     mlflow.set_experiment(model_cfg.get("mlflow_experiment", "robustam-ppo"))
@@ -149,9 +211,12 @@ def train(
                 "algorithm": algorithm,
                 "policy": policy,
                 "fold_id": fold_id,
+                "feature_store_run_id": fs_tag,  # 정규화 재현 출처(config.inference.scaler_run_id에 복사)
                 "total_timesteps": total_timesteps,
                 "window": cfg["window"],
                 "transaction_cost": cfg["transaction_cost"],
+                "train_cost_multiplier": cost_multiplier,  # λ (이슈 #34 개선안 A, 학습 전용)
+                "vol_penalty_coef": vol_penalty_coef,  # κ (이슈 #34 개선안 D, 학습 전용)
                 "seed": seed,
             }
         )
@@ -160,17 +225,32 @@ def train(
         if "n_steps" in model_cfg:
             # SB3 기본값(2048) 오버라이드 — 짧은 fold·테스트에서 rollout을 줄이는 용도.
             ppo_kwargs["n_steps"] = int(model_cfg["n_steps"])
+        # PPO 안정화 하이퍼파라미터 — config에 있을 때만 넘겨 SB3 기본값을 보존한다.
+        # 이슈 #34에서 `clip_fraction 0.33`·`approx_kl 0.038`로 업데이트가 과격한 것이
+        # 관측돼(과매매 원인 후보) 튜닝 통로를 연다. §2(보상·행동공간)와 무관한 학습 설정이다.
+        for key, cast in (("learning_rate", float), ("target_kl", float), ("ent_coef", float)):
+            if model_cfg.get(key) is not None:
+                ppo_kwargs[key] = cast(model_cfg[key])
+        mlflow.log_params({k: ppo_kwargs[k] for k in ("learning_rate", "target_kl", "ent_coef")
+                           if k in ppo_kwargs})
         model = PPO(policy, env, **ppo_kwargs)
         model.learn(total_timesteps=total_timesteps)
 
-        model_path = model_dir / f"ppo_fold{fold_id}_{run.info.run_id}.zip"
+        # 파일명에 build run_id를 박아, 어느 정규화 통계로 학습됐는지 파일만 봐도 알 수 있게 한다.
+        model_path = model_dir / f"ppo_fold{fold_id}_{fs_tag}_{run.info.run_id}.zip"
         model.save(str(model_path))
         mlflow.log_artifact(str(model_path))
 
         metrics = evaluate(model, cfg, fold_id, split="valid")
         mlflow.log_metrics(metrics)
 
-        result = {"run_id": run.info.run_id, "model_path": str(model_path), "fold_id": fold_id}
+        result = {
+            "run_id": run.info.run_id,
+            "model_path": str(model_path),
+            "fold_id": fold_id,
+            "seed": seed,
+            "feature_store_run_id": fs_run_id,  # 배포 시 config.inference.scaler_run_id에 넣을 값
+        }
         result.update(metrics)
         return result
 
@@ -180,10 +260,25 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="config/config.yaml")
     parser.add_argument("--fold-id", type=int, default=None)
     parser.add_argument("--total-timesteps", type=int, default=None)
+    parser.add_argument(
+        "--seed", type=int, default=None, help="config model.seed 오버라이드(배포 후보 늘리기용)"
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = _parse_args()
-    result = train(args.config, fold_id=args.fold_id, total_timesteps=args.total_timesteps)
+    result = train(
+        args.config,
+        fold_id=args.fold_id,
+        total_timesteps=args.total_timesteps,
+        seed=args.seed,
+    )
     print(result)
+    # 배포용 안내: 이 policy를 서빙하려면 config.inference를 아래 값으로 채운다(이슈 #27).
+    print(
+        "\n[배포] config.inference에 복사:\n"
+        f"  model_path: {result['model_path']!r}\n"
+        f"  scaler_run_id: {result['feature_store_run_id']!r}\n"
+        f"  scaler_fold_id: {result['fold_id']}"
+    )

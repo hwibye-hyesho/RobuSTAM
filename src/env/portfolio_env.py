@@ -28,13 +28,17 @@ verbose 버전을 쓰는 것은 스텝별 중간값(portfolio_return·turnover·
 
 from __future__ import annotations
 
+from collections import deque
+
 import gymnasium as gym
 import numpy as np
 import pandas as pd
 from gymnasium import spaces
 
 from src.config_loader import (
+    get_asset_features,
     get_assets,
+    get_market_features,
     get_state_dim,
     get_transaction_cost,
     get_window,
@@ -61,6 +65,16 @@ class PortfolioEnv(gym.Env):
     returns_df : 익일 로그수익률 (`src.data.feature_store.load_targets` 출력).
         컬럼 = `fwd_ret_<asset>` 순서, index = state_df와 동일.
     cfg : config.yaml 사전. 생략 시 기본 경로에서 로드한다.
+    cost_multiplier : 보상 계산에만 곱하는 거래비용 가중치 λ (기본 1.0 = 실비용 그대로).
+        **학습 전용 셰이핑 장치**다(이슈 #34 개선안 A). 1.0이 아닌 값은 학습 env에서만 쓰고,
+        평가·백테스트는 반드시 1.0(=`config.transaction_cost` 원값)을 유지해야 한다 —
+        CLAUDE.md §2의 "편도 0.1%" 원칙은 성과 측정 축에 대한 것이므로, 여기를 건드리면
+        벤치마크와 다른 자로 재는 셈이 된다.
+    vol_penalty_coef : 위험조정 페널티 계수 κ (기본 0.0 = 페널티 없음, 이슈 #34 개선안 D).
+        `R = log_ret − λ·c·turnover − κ·σ_recent`의 κ. σ_recent는 최근 실현 포트폴리오
+        로그수익률의 표준편차로, env가 롤링 윈도우(`model.vol_penalty_window`, 기본 20)로
+        **직전 스텝까지의 값만** 모아 계산한다(인과성 유지 — 이번 스텝 수익률은 아직 미포함).
+        λ와 직교하는 **학습 전용 셰이핑**이며, 성과 측정 축은 건드리지 않는다. 음수는 거부한다.
     """
 
     metadata = {"render_modes": []}
@@ -70,19 +84,47 @@ class PortfolioEnv(gym.Env):
         state_df: pd.DataFrame,
         returns_df: pd.DataFrame,
         cfg: dict | None = None,
+        cost_multiplier: float = 1.0,
+        vol_penalty_coef: float = 0.0,
     ) -> None:
         super().__init__()
         self.cfg = cfg if cfg is not None else load_config()
         self.W = get_window(self.cfg)
         self.assets = get_assets(self.cfg)
         self.n_assets = len(self.assets)
+        # 지표 개수는 config.features에서 받아 187 고정이 아닌 가변 D를 지원한다
+        # (민지 Feature Store 스키마 변형: D=166/171/172 등에서 그대로 소비).
+        self.asset_features = get_asset_features(self.cfg)
+        self.market_features = get_market_features(self.cfg)
+        self.n_asset_features = len(self.asset_features)
+        self.n_market_features = len(self.market_features)
         self.state_dim = get_state_dim(self.cfg)
-        self.c = get_transaction_cost(self.cfg)
+        if cost_multiplier <= 0:
+            raise ValueError(f"cost_multiplier는 양수여야 합니다: {cost_multiplier}")
+        self.cost_multiplier = float(cost_multiplier)
+        # 실비용 c_real은 그대로 보존하고, 보상에 쓰는 비율만 λ배 한다.
+        self.c_real = get_transaction_cost(self.cfg)
+        self.c = self.c_real * self.cost_multiplier
 
-        expected_state_cols = schema.feature_names(self.W)
+        # 위험조정 페널티 κ (이슈 #34 개선안 D). 0.0이면 페널티 없음 = 기존 동작.
+        if vol_penalty_coef < 0:
+            raise ValueError(f"vol_penalty_coef(κ)는 음수일 수 없습니다: {vol_penalty_coef}")
+        self.vol_penalty_coef = float(vol_penalty_coef)
+        model_cfg = self.cfg.get("model", {}) if isinstance(self.cfg, dict) else {}
+        self.vol_penalty_window = int(model_cfg.get("vol_penalty_window", 20))
+        if self.vol_penalty_window < 2:
+            raise ValueError(
+                f"vol_penalty_window는 2 이상이어야 합니다: {self.vol_penalty_window}"
+            )
+
+        expected_state_cols = schema.feature_names(
+            self.W,
+            asset_features=self.asset_features,
+            market_features=self.market_features,
+        )
         if list(state_df.columns) != expected_state_cols:
             raise ValueError(
-                "state_df 컬럼이 schema.feature_names(W)와 일치하지 않습니다. "
+                "state_df 컬럼이 schema.feature_names(W, features…)와 일치하지 않습니다. "
                 "src.data.assemble.assemble_state_matrix 출력을 사용하세요."
             )
 
@@ -100,7 +142,11 @@ class PortfolioEnv(gym.Env):
         self._state = state_df.reset_index(drop=True)
         # 민지 targets은 로그수익률(선택지 α: 여기서 산술수익률로 변환해 도현에 넘김)
         self._log_returns = returns_df.reset_index(drop=True).to_numpy(dtype=np.float64)
-        self._prev_weight_slice = schema.prev_weight_slice(self.W)
+        self._prev_weight_slice = schema.prev_weight_slice(
+            self.W,
+            n_asset_features=self.n_asset_features,
+            n_market_features=self.n_market_features,
+        )
 
         self.observation_space = spaces.Box(
             low=-np.inf,
@@ -117,6 +163,8 @@ class PortfolioEnv(gym.Env):
 
         self._t: int = 0
         self._current_weight = np.zeros(self.n_assets, dtype=np.float64)
+        # 최근 실현 포트폴리오 로그수익률 버퍼(σ_recent 산출용, 개선안 D). reset에서 비운다.
+        self._return_history: deque[float] = deque(maxlen=self.vol_penalty_window)
 
     def reset(
         self,
@@ -129,6 +177,7 @@ class PortfolioEnv(gym.Env):
         # 초기 비중: SHV(현금성) 100% — 무위험 상태 출발 (팀 회의 확정 옵션 a)
         self._current_weight = np.zeros(self.n_assets, dtype=np.float64)
         self._current_weight[self.assets.index("SHV")] = 1.0
+        self._return_history.clear()
         return self._obs(), {}
 
     def step(
@@ -153,25 +202,41 @@ class PortfolioEnv(gym.Env):
         # 3) 선택지 α: 로그수익률 → 산술수익률 (도현 calculate_reward 계약)
         r_arith = np.expm1(r_log)
 
-        # 4) 보상 계산은 src.reward 모듈에 위임 (env와 reward 분리 — 팀 회의 확정)
+        # 4) σ_recent = 직전 스텝까지 실현된 포트폴리오 로그수익률의 표준편차(개선안 D).
+        #    이번 스텝 수익률은 아직 안 넣는다 — 행동 시점에 알 수 없는 값이라 인과성 위반이 된다.
+        #    표본이 2개 미만이면 표준편차가 정의되지 않으므로 0.0(에피소드 초반 페널티 면제).
+        recent_vol = (
+            float(np.std(self._return_history)) if len(self._return_history) >= 2 else 0.0
+        )
+
+        # 5) 보상 계산은 src.reward 모듈에 위임 (env와 reward 분리 — 팀 회의 확정)
         detail = calculate_reward_verbose(
             prev_weights=w_prev,
             new_weights=w_new,
             asset_returns=r_arith,
             transaction_cost_rate=self.c,
+            vol_penalty_coef=self.vol_penalty_coef,
+            recent_vol=recent_vol,
         )
         reward = detail["reward"]
 
-        # 5) 상태 업데이트 (완전 리밸런싱 가정) + 시간 인덱스 진행
+        # 6) 상태 업데이트 (완전 리밸런싱 가정) + 시간 인덱스 진행
         self._current_weight = w_new
+        self._return_history.append(detail["log_return"])
         self._t += 1
 
         terminated = self._t >= len(self._state) - 1
+        # info["cost"]는 항상 **실비용**(c_real × turnover)을 보고한다 — λ를 걸어도 진단·집계가
+        # 실제로 나간 돈을 가리키게 하기 위함이다. 보상에 반영된 셰이핑 비용은 따로 노출한다.
+        # (λ=1이면 둘이 같으므로 기존 호출부 동작은 그대로다.)
         info = {
             "portfolio_return": detail["portfolio_return"],
             "log_return": detail["log_return"],
             "turnover": detail["turnover"],
-            "cost": detail["transaction_cost"],
+            "cost": detail["turnover"] * self.c_real,
+            "shaped_cost": detail["transaction_cost"],
+            "recent_vol": recent_vol,
+            "vol_penalty": detail["vol_penalty"],
             "weights": w_new.astype(np.float32).copy(),
         }
         return self._obs(), reward, terminated, False, info

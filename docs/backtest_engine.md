@@ -12,8 +12,10 @@
 |---|---|---|
 | NAV 갱신 및 수수료 차감 | `src/backtest/engine.py` | ✅ 구현 |
 | 멀티 벤치마크 (1/N · 60:40 · B&H) | `src/backtest/benchmark.py` | ✅ 구현 |
-| walk-forward 백테스트 루프 | `src/backtest/runner.py` | ⏳ 3주차 |
+| 정책→백테스트 어댑터 | `src/backtest/policy.py` | ✅ 구현 (PR #43) |
+| walk-forward 백테스트 루프 | `src/backtest/runner.py` | ✅ 구현 (§4-3) |
 | 결과 저장 (S3) | `src/backtest/s3_results.py` | ✅ 구현 |
+| FE 대시보드용 JSON 익스포터 | `src/backtest/export.py` | ✅ 구현 (§4-4) |
 | 결과 저장 (DB 연동) | `src/backtest/engine.py` | ⏳ 도현과 협의 후 |
 
 ---
@@ -150,6 +152,164 @@ IAM Role을 쓰는 게 더 안전하다(이 경우 `.env` 값은 무시되고 Ro
 
 ---
 
+## 4-3. Walk-forward 백테스트 루프 (`src/backtest/runner.py`)
+
+`config.split`(§4-1, anchor 2010·test_blocks 3개·embargo_days 34)이 정의하는 fold마다
+policy(`policy.py`)와 벤치마크 3종(`benchmark.py`)을 같은 기간에 대해 계산하고, CLAUDE.md
+§1 판정 기준으로 비교한 뒤 넷 다 S3에 저장한다.
+
+```
+fold_id ∈ {1..len(config.split.test_blocks)}  (1부터, splits.py 관례)
+    │
+    ├─ policy.run_policy_on_fold()      → RL policy NAV
+    ├─ benchmark.run_equal_weight()     → 1/N NAV
+    ├─ benchmark.run_sixty_forty()      → 60:40 NAV
+    └─ benchmark.run_buy_and_hold()     → B&H NAV
+         │  (넷 다 policy.summarize()로 지표화)
+         ├─ s3_results.save_results_to_s3()  ×4  (아래 run_id 규칙)
+         └─ 콘솔 리포트 (전략별 지표 + 벤치마크 대비 판정)
+```
+
+### S3 저장 단위 — fold당 4개 run (팀 확정)
+`save_results_to_s3()`는 수정하지 않고 그대로 4번 호출한다. **전략 하나 = run 하나**로
+저장하며, run_id는 다음 규칙을 따른다:
+
+| 전략 | run_id | 예시(fold1) |
+|---|---|---|
+| RL policy | `fold{N}_policy` | `fold1_policy` |
+| 1/N | `fold{N}_1n` | `fold1_1n` |
+| 60:40 | `fold{N}_60_40` | `fold1_60_40` |
+| B&H | `fold{N}_bh` | `fold1_bh` |
+
+이전(2주차)엔 이 규칙이 없어 스모크 테스트 run(`20260713_smoke-test`) 1건만 S3에 존재했다
+— 실제 벤치마크 3종을 저장한 선례는 없었다. 지금부터는 fold마다 4개 run이 쌓인다.
+
+### 하이브리드 판정 — 성과(CLAUDE.md §1) AND 정상성(이슈 #46, 팀 확정)
+`beats_target=True`는 두 축을 **AND**로 결합한다.
+
+**① 성과 — 벤치마크마다 따로 계산**, 다음 중 하나라도 만족:
+```
+sharpe_improvement_pct = (policy.sharpe - benchmark.sharpe) / |benchmark.sharpe|   ≥ 0.15
+mdd_defense_pct        = (|benchmark.mdd| - |policy.mdd|) / |benchmark.mdd|        ≥ 0.20
+```
+분모가 0이면(벤치마크 샤프·MDD가 정확히 0) `nan`으로 두고 해당 조건은 `False` 처리한다
+(0으로 나누기 방지 — 판정 불능을 "달성"으로 오판하지 않도록).
+
+**② 정상성 — policy 자체의 절대적 속성**(비교 대상 벤치마크와 무관해 한 번만 계산하고
+모든 벤치마크 비교에 공통 적용), 둘 다 만족해야 함:
+```
+weight_deviation_ok = policy.weight_deviation ≥ WEIGHT_DEVIATION_TARGET (0.05)   # 60:40 흉내 방지
+turnover_ok         = policy.avg_turnover     ≤ TURNOVER_TARGET (0.3)            # 과매매 방지
+```
+`weight_deviation`(`policy.summarize()`가 계산)은 60:40 벤치마크 대비 Active Share를
+매일 계산해 기간 평균한 값이다: `mean_over_days(0.5 * Σ|policy_wᵢ - benchmark_wᵢ|)`.
+이슈 #34에서 낮은 learning_rate가 1/N에 수렴해 편차 0에 가까운 채로 좋은 샤프를 내는
+"패시브 흉내"가 관찰됐던 것이 이 하한선의 도입 배경이다.
+
+`out[name]`에는 `weight_deviation_ok`/`turnover_ok`도 함께 담겨 있어, 어떤 벤치마크
+비교든 policy가 왜 떨어졌는지(성과 부족 vs 정상성 미달) 바로 확인할 수 있다.
+
+### 결과 딕셔너리
+`run_fold()`가 반환하는 `strategies`/`comparison`의 값은 `policy.summarize()`가 만드는
+순수 dict를 그대로 옮긴 것이다 — `summarize()`에 새 키가 추가돼도 `runner.py`·저장·출력
+로직은 그대로 담아 옮기기만 하므로 손댈 필요가 없다.
+
+### CLI
+`policy.py`의 `--fold-id`/`--split`/`--model-path`/`--initial-nav` 패턴을 그대로 따른다.
+`--fold-id`를 생략하면 `config.split.test_blocks` 개수만큼 전체 fold를 순회한다.
+```bash
+python -m src.backtest.runner                 # test split, 전체 fold
+python -m src.backtest.runner --fold-id 2      # fold2만
+```
+
+---
+
+## 4-4. FE 대시보드용 JSON 익스포터 (`src/backtest/export.py`)
+
+`runner.run_fold()`를 모든 fold에서 실행해 전략별 NAV 시계열·지표를 하나의 JSON으로 조립,
+FE(`frontend/app/backtest/`)가 소비하는 정적 파일 `frontend/public/backtest.json`으로 저장한다.
+서빙 API(`src/api/`)는 건드리지 않는 **배치 산출물** — Vercel/Render 배포에서도 별도 인프라 없이
+정적 자원으로 동작한다.
+
+### JSON 계약
+`loader.ts`와 정확히 일치한다:
+```json
+{
+  "generated_at": "2026-07-27T05:12:33+00:00",
+  "initial_nav": 1000000,
+  "periods":   [{"fold_id": 1, "start": "2020-01-02", "end": "2021-12-31"}, ...],
+  "strategies": [
+    {
+      "name": "RL policy",
+      "color": "#8b5cf6",
+      "nav":     [{"date": "YYYY-MM-DD", "value": 정규화(초기=1)}, ...],
+      "metrics": {"cagr", "sharpe", "mdd", "vol", "total_return",
+                  "avg_turnover", "total_cost"}
+    },
+    ...  // "60:40", "1/N", "B&H"
+  ],
+  "fold_table": [{"fold_id", "period", "sharpe", "cagr", "mdd"}, ...],   // RL policy만
+  "comparison": [{"fold_id", "vs_benchmark": ...}, ...],                 // runner._compare 원본
+  "verdict_summary": {                                                  // 벤치마크별 fold 통과 집계
+    "1/N":   {"folds_passed": 1, "folds_total": 3, "pass_rate": 0.333},
+    "60:40": {"folds_passed": 0, "folds_total": 3, "pass_rate": 0.0},
+    "B&H":   {"folds_passed": 2, "folds_total": 3, "pass_rate": 0.667}
+  }
+}
+```
+- **NAV 이어붙이기**: fold 3개는 test 블록이 disjoint(2020-21, 22-23, 24-25). 각 fold를
+  정규화(초기=1)한 뒤, 다음 fold의 값들에 이전 fold의 마지막 값을 배수로 곱해 **연속 곡선** 하나를
+  만든다. FE의 `PerformanceChart`가 mock과 동일한 shape을 기대해서 이렇게 조립한다.
+- **지표 재계산**: `summarize()`가 반환하는 fold별 지표는 순수 이어붙임 지표가 아니라 각 fold의
+  값이라, 익스포터가 이어붙인 시계열에서 CAGR·Sharpe·MDD·Vol을 다시 계산해 표에 노출한다.
+- **파일 미존재 → mock fallback**: 로컬 개발·모델 미학습 환경에서 JSON이 없으면 loader가
+  `mock.ts`로 조용히 넘어가고 뱃지가 "합성 데이터"로 표시된다. 코드에 절대 하드코딩된 값 없음.
+- **`verdict_summary`(`_summarize_verdict()`)**: 벤치마크별로 하이브리드 판정
+  (`comparison[name]["beats_target"]` — 성과 AND 정상성, §4-3)을 만족한 fold 개수·비율만
+  집계한다. `"overall_pass"` 같은 이분법 합격/불합격 필드는 일부러 넣지 않았다 — 숫자만
+  내고 최종 판정은 사람이 한다. `loader.ts`는 아직 이 키를 읽지 않는다(옵셔널 필드라
+  추가해도 FE 동작에 영향 없음).
+
+### CLI
+```bash
+python -m src.backtest.export                                      # 기본 경로에 저장(로컬만)
+python -m src.backtest.export --out frontend/public/backtest.json  # 명시
+python -m src.backtest.export --model-path runs/best.zip           # 모델 override
+python -m src.backtest.export --upload-s3                          # 로컬 저장 + S3 업로드
+```
+결과 파일은 `.gitignore`(`frontend/public/backtest.json`)로 추적 제외 — 코드가 아닌
+데이터 산출물이며, 학습 파이프라인·수동 실행이 원본이다.
+
+### daily.yml 자동화
+"추천 비중 precompute" 바로 다음, "S3 업로드" 바로 앞에서 `--upload-s3`로 매일 실행된다
+(policy.zip 수신·precompute와 동일하게 `vars.AWS_ROLE_ARN` gate + `continue-on-error: true`
+— 백테스트 리포트 실패가 daily.yml 본연의 데이터 갱신 임무를 막지 않는다).
+
+### Vercel 배포 데이터 확보 흐름
+Vercel은 저장소를 clone해 빌드하므로 `.gitignore`된 `backtest.json`은 자동으로 못 얻는다.
+아래 3단계로 실데이터를 노출한다.
+
+```
+① 백엔드                            ② S3                                     ③ Vercel prebuild
+python -m src.backtest.export      s3://{bucket}/{prefix}/frontend/         node scripts/fetch-backtest.mjs
+  --upload-s3           ─────────>  backtest.json               ─────────>   → public/backtest.json
+                                    (ContentType: application/json)          → loader.ts가 실데이터로 렌더
+```
+
+- **S3 키 계약**: `{s3_prefix}/frontend/backtest.json` (`_s3_key()`). 서빙측 `s3_fetch.py`가
+  쓰는 `{prefix}/precompute/latest.json`과 동일한 prefix 규칙이라 IAM/버킷 정책 관리 통일.
+- **Vercel 환경변수**: `BACKTEST_JSON_URL=https://{bucket}.s3.{region}.amazonaws.com/{prefix}/frontend/backtest.json`
+  (Vercel 대시보드 → Project → Environment Variables). 미설정 시 prebuild가 조용히 skip
+  → 배포는 mock 뱃지로 뜬다(빌드 실패하지 않음).
+- **접근 방식**: S3 객체는 public-read여야 Vercel의 `fetch()`가 접근 가능하다. 팀 정책상
+  민감정보가 아니면 버킷 정책으로 `frontend/*` 프리픽스만 열어두는 걸 권장(민감하면
+  대안: CloudFront + signed URL, 또는 익스포터가 매번 presigned URL을 발급해 Vercel에
+  주입 — 별도 협의).
+- **실패 정책**: prebuild 스크립트는 어떤 에러(URL 없음·HTTP 4xx/5xx·파싱 오류)에서도
+  exit 0. 빌드가 절대 중단되지 않는다 — mock으로라도 대시보드가 뜨는 것을 우선한다.
+
+---
+
 ## 5. 설계 결정
 
 ### 5-1. 거래비용률 — config.yaml 단일 출처
@@ -186,3 +346,8 @@ IAM Role을 쓰는 게 더 안전하다(이 경우 `.env` 값은 무시되고 Ro
 | v0.2 | 2026-07-08 | 리밸런싱 시점을 end-of-day → start-of-day로 변경, env와 관점 통일. 완전 리밸런싱(드리프트 무시) 가정 명시. |
 | v0.3 | 2026-07-11 | `benchmark.py`(1/N·60:40·B&H) 구현 반영. 60:40 그룹 내부 균등분배 확정, B&H 실제 드리프트 계산 로직 명시. |
 | v0.4 | 2026-07-13 | `s3_results.py`(백테스트 결과 S3 저장) 구현 반영. `BacktestEngine.save_results()` 추가, 버킷은 `data.s3_bucket` 재사용. |
+| v0.5 | 2026-07-21 | §4-3 추가: `runner.py`(walk-forward 루프) 구현. fold당 policy+벤치마크 3종을 `fold{N}_{policy,1n,60_40,bh}` run_id로 각각 별도 저장(팀 확정). CLAUDE.md §1 판정(샤프 15%+ 개선 또는 MDD 20%+ 방어) 로직 추가. 이슈 #46 지표는 `summarize()` 확장으로 나중에 추가 가능하도록 결과 dict 구조만 열어둠. `policy.py`(PR #43, 어댑터) 누락돼 있던 상태표 행도 함께 보강. |
+| v0.6 | 2026-07-27 | §4-4 추가: `export.py`(FE 대시보드용 JSON 익스포터) 구현. `run_fold()`에 `nav_by_strategy` 필드 추가(additive). 4주 잔여 FE mock→실데이터 교체(수익곡선·벤치마크표·fold표 3위젯). 확장 지표(quantstats·기여도·상관 등)는 6주 작업에서 교체 예정. |
+| v0.7 | 2026-07-27 | §4-4에 Vercel 배포 데이터 확보 흐름 추가. `export.py --upload-s3` + `frontend/scripts/fetch-backtest.mjs`(prebuild 훅)로 백엔드→S3→Vercel 파이프라인 구축. `BACKTEST_JSON_URL` 미설정 시 mock으로 조용히 fallback. |
+| v0.8 | 2026-07-28 | `_summarize_verdict()` 추가 — 벤치마크별 fold 통과 개수·비율(`verdict_summary`)을 JSON 계약에 포함. 이슈 #46 판정 기준 미확정이라 이분법 합격/불합격 필드는 넣지 않음. `daily.yml`에 `export.py --upload-s3` 스텝을 precompute 뒤·S3 업로드 앞에 추가(같은 gate·continue-on-error 패턴). |
+| v0.9 | 2026-07-30 | 이슈 #46 팀 확정 반영: `policy.summarize()`에 `weight_deviation`(60:40 대비 Active Share 기간평균) 추가, `runner._compare_to_benchmarks()`를 하이브리드 판정(성과 OR AND 정상성 AND)으로 변경. `WEIGHT_DEVIATION_TARGET`(0.05)·`TURNOVER_TARGET`(0.3) 신설. `comparison[name]`에 `weight_deviation_ok`/`turnover_ok` 필드 추가(디버깅용). `_summarize_verdict()`는 로직 변경 없이 이 새 `beats_target`을 그대로 집계. |
