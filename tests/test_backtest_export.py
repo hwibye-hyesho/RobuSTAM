@@ -1,13 +1,17 @@
-"""src.backtest.export 테스트 — FE JSON 계약과 fold 연속화 로직을 검증한다.
+"""src.backtest.export 테스트 — FE JSON 계약·fold 연속화·MLflow 기록 로직을 검증한다.
 
 실제 모델·Feature Store 없이 `run_fold_fn`을 가짜로 주입해, 익스포터가
 NAV를 이어붙이고 지표를 재계산해서 계약대로 JSON을 조립하는지만 확인한다.
+`_log_to_mlflow()`는 실제 MLflow 서버·DB에 붙지 않고 `ex.mlflow`의 함수들을 mock해서
+호출 인자만 검증한다(연결 실패해도 예외를 던지지 않는지 포함).
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+
+from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pandas as pd
@@ -44,7 +48,7 @@ def _fake_run_fold_factory(initial_nav: float):
         strategies = {
             name: {
                 "total_return": 0.1, "sharpe": 1.0, "mdd": -0.05,
-                "avg_turnover": 0.02, "total_cost": 500.0,
+                "avg_turnover": 0.02, "total_cost": 500.0, "weight_deviation": 0.08,
             }
             for name in ex.STRATEGY_ORDER
         }
@@ -183,7 +187,10 @@ def test_build_export_produces_valid_contract(cfg_path):
         assert s["color"].startswith("#")
         assert len(s["nav"]) == 15  # 5일 × 3 fold, 이어붙임
         assert s["nav"][0]["value"] == pytest.approx(1.0)  # 초기 정규화
-        for k in ("cagr", "sharpe", "mdd", "vol", "total_return", "avg_turnover", "total_cost"):
+        for k in (
+            "cagr", "sharpe", "mdd", "vol", "total_return",
+            "avg_turnover", "total_cost", "weight_deviation",
+        ):
             assert k in s["metrics"]
 
     # fold_table은 RL policy 지표
@@ -295,3 +302,97 @@ def test_upload_env_bucket_overrides_config(tmp_path, monkeypatch, _cfg_with_buc
 
     assert url is not None
     assert "override-bucket" in url
+
+
+# ── ⑦ _log_to_mlflow: 기록 실패가 나머지 파이프라인을 막지 않는지 ──
+def _fake_export_result():
+    return {
+        "strategies": [
+            {
+                "name": "RL policy",
+                "metrics": {
+                    "sharpe": 1.23, "mdd": -0.08, "cagr": 0.15, "total_return": 0.20,
+                    "weight_deviation": 0.07, "avg_turnover": 0.12, "total_cost": 543.0,
+                },
+            },
+        ],
+        "verdict_summary": {
+            "1/N": {"folds_passed": 2, "folds_total": 3, "pass_rate": 2 / 3},
+            "60:40": {"folds_passed": 1, "folds_total": 3, "pass_rate": 1 / 3},
+            "B&H": {"folds_passed": 3, "folds_total": 3, "pass_rate": 1.0},
+        },
+    }
+
+
+def _stub_mlflow_success(monkeypatch, *, experiment_exists=True):
+    """create_experiment 경로를 거치지 않도록 experiment가 이미 있다고 stub(기본값)."""
+    monkeypatch.setattr(ex.mlflow, "set_tracking_uri", Mock())
+    monkeypatch.setattr(
+        ex.mlflow, "get_experiment_by_name",
+        Mock(return_value=(object() if experiment_exists else None)),
+    )
+    create_experiment = Mock()
+    monkeypatch.setattr(ex.mlflow, "create_experiment", create_experiment)
+    monkeypatch.setattr(ex.mlflow, "set_experiment", Mock())
+    monkeypatch.setattr(ex.mlflow, "start_run", MagicMock())
+    log_param = Mock()
+    log_metric = Mock()
+    monkeypatch.setattr(ex.mlflow, "log_param", log_param)
+    monkeypatch.setattr(ex.mlflow, "log_metric", log_metric)
+    monkeypatch.setattr(ex.mlflow, "log_artifact", Mock())
+    monkeypatch.setattr(ex.subprocess, "run", Mock(return_value=Mock(stdout="abc1234\n")))
+    return create_experiment, log_param, log_metric
+
+
+def test_log_to_mlflow_swallows_connection_failure(monkeypatch, caplog):
+    """연결 실패(어떤 예외든) 시 예외를 던지지 않고 경고만 남기고 조용히 return한다."""
+    monkeypatch.setattr(
+        ex.mlflow, "set_tracking_uri", Mock(side_effect=ConnectionError("연결 실패")),
+    )
+    with caplog.at_level("WARNING"):
+        ex._log_to_mlflow(_fake_export_result(), "dummy.json")  # 예외 없이 정상 반환
+    assert "MLflow 기록 실패" in caplog.text
+
+
+def test_log_to_mlflow_logs_correct_params_and_metrics(monkeypatch):
+    """정상 상황에서 params(feature_set·git_commit·run_source)·metrics가 올바르게 전달된다."""
+    monkeypatch.setenv("FEATURE_SET", "full")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    _, log_param, log_metric = _stub_mlflow_success(monkeypatch)
+
+    ex._log_to_mlflow(_fake_export_result(), "dummy.json")
+
+    params = {c.args[0]: c.args[1] for c in log_param.call_args_list}
+    assert params == {"feature_set": "full", "git_commit": "abc1234", "run_source": "local"}
+
+    metrics = {c.args[0]: c.args[1] for c in log_metric.call_args_list}
+    assert metrics == {
+        "sharpe": 1.23, "mdd": -0.08, "cagr": 0.15, "total_return": 0.20,
+        "weight_deviation": 0.07, "avg_turnover": 0.12, "total_cost": 543.0,
+        "pass_rate_1n": pytest.approx(2 / 3), "pass_rate_60_40": pytest.approx(1 / 3),
+        "pass_rate_bh": 1.0,
+    }
+
+
+def test_log_to_mlflow_run_source_is_daily_cron_under_github_actions(monkeypatch):
+    """GITHUB_ACTIONS 환경변수가 있으면 run_source가 daily_cron으로 기록된다."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    _, log_param, _ = _stub_mlflow_success(monkeypatch)
+
+    ex._log_to_mlflow(_fake_export_result(), "dummy.json")
+
+    params = {c.args[0]: c.args[1] for c in log_param.call_args_list}
+    assert params["run_source"] == "daily_cron"
+
+
+def test_log_to_mlflow_creates_experiment_with_s3_artifact_location(monkeypatch):
+    """experiment가 처음 생성될 때 artifact_location이 s3://{S3_BUCKET}/mlflow-artifacts다."""
+    monkeypatch.setenv("S3_BUCKET", "robustam-teamkimfour")
+    create_experiment, _, _ = _stub_mlflow_success(monkeypatch, experiment_exists=False)
+
+    ex._log_to_mlflow(_fake_export_result(), "dummy.json")
+
+    create_experiment.assert_called_once_with(
+        ex.MLFLOW_EXPERIMENT_NAME,
+        artifact_location="s3://robustam-teamkimfour/mlflow-artifacts",
+    )

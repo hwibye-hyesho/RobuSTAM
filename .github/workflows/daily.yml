@@ -71,6 +71,7 @@ jobs:
         env:
           S3_BUCKET: ${{ vars.S3_BUCKET }}
           S3_PREFIX: ${{ vars.S3_PREFIX }}
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
         run: python -m src.backtest.export --upload-s3
 
       - name: S3 업로드

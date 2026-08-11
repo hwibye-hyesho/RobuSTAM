@@ -19,7 +19,7 @@
                     # fold를 이어붙인 정규화 시계열(초기=1). fold 경계는 값이 연속되도록
                     # 이전 fold의 마지막 값을 곱해 스케일링.
                 "metrics": {"cagr", "sharpe", "mdd", "vol", "total_return",
-                            "avg_turnover", "total_cost"}
+                            "avg_turnover", "total_cost", "weight_deviation"}
             }, ...
         ],
         "fold_table": [{"fold_id", "period", "sharpe", "cagr", "mdd"}, ...]   # RL policy만
@@ -31,6 +31,11 @@
             # loader.ts는 아직 이 키를 안 읽음(옵셔널 필드라 추가해도 FE는 그대로 동작).
     }
 
+MLflow 기록: `write_export()` 뒤에 `_log_to_mlflow()`로 policy 지표·벤치마크 pass_rate를
+MLflow(로컬 Docker 서버 HTTP 또는 daily.yml cron의 Supabase Postgres 직접 연결)에 남긴다.
+`MLFLOW_TRACKING_URI` 하나로 두 경로가 분기되고, 기록 실패는 절대 나머지 파이프라인을
+막지 않는다(예외를 삼키고 경고만 남김).
+
 실행:
     python -m src.backtest.export
     python -m src.backtest.export --out path/file.json --model-path runs/best.zip
@@ -40,15 +45,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import mlflow
 import numpy as np
 import pandas as pd
 
 from src.backtest.runner import _fold_ids, run_fold
 from src.config_loader import DEFAULT_CONFIG_PATH, get_inference, load_config
+
+logger = logging.getLogger(__name__)
 
 # FE mock.ts와 이름·색이 동일해야 시각적 일관성이 유지된다(전략 순서도 mock과 동일).
 STRATEGY_ORDER: tuple[str, ...] = ("RL policy", "60:40", "1/N", "B&H")
@@ -58,6 +69,12 @@ STRATEGY_COLOR: dict[str, str] = {
     "1/N": "#a5b4fc",
     "B&H": "#dc2626",
 }
+
+# MLflow metric 키에 못 쓰는 문자(/, :, &)를 피하기 위한 벤치마크 짧은 이름
+# (runner._STRATEGY_KEYS와 같은 관례, 모듈 간 private import를 피하려고 여기서 별도 정의).
+_MLFLOW_BENCHMARK_KEY: dict[str, str] = {"1/N": "1n", "60:40": "60_40", "B&H": "bh"}
+
+MLFLOW_EXPERIMENT_NAME = "robustam-backtest"
 
 DEFAULT_OUT_PATH = "frontend/public/backtest.json"
 TRADING_DAYS_PER_YEAR = 252
@@ -177,6 +194,9 @@ def build_export(
         metrics["total_cost"] = (
             float(np.sum([m["total_cost"] for m in fold_metrics])) if fold_metrics else 0.0
         )
+        metrics["weight_deviation"] = (
+            float(np.mean([m["weight_deviation"] for m in fold_metrics])) if fold_metrics else 0.0
+        )
         strategies.append(
             {"name": name, "color": STRATEGY_COLOR[name], "nav": concat_pts, "metrics": metrics}
         )
@@ -275,6 +295,59 @@ def upload_to_s3(
     return url
 
 
+def _log_to_mlflow(export_result: dict[str, Any], json_path: str) -> None:
+    """백테스트 결과를 MLflow에 기록한다 — 기본 Compare 기능으로 실행 이력을 비교하기 위함.
+
+    `MLFLOW_TRACKING_URI` 하나로 두 경로를 분기한다: 로컬 개발은 Docker MLflow 서버(HTTP,
+    기본값 `http://localhost:5000`), daily.yml cron 실행은 서버 없이 Supabase Postgres에
+    직접 붙는다(SQLAlchemyStore — requirements.txt의 sqlalchemy·alembic·psycopg2-binary 필요).
+
+    실패(연결 불가 등 어떤 예외든)는 `logger.warning()`으로만 남기고 조용히 return한다 —
+    MLflow 기록은 daily.yml의 나머지 스텝(S3 업로드 등)을 절대 막으면 안 된다.
+    """
+    try:
+        tracking_uri = os.environ.get("MLFLOW_TRACKING_URI", "http://localhost:5000")
+        mlflow.set_tracking_uri(tracking_uri)
+
+        if mlflow.get_experiment_by_name(MLFLOW_EXPERIMENT_NAME) is None:
+            mlflow.create_experiment(
+                MLFLOW_EXPERIMENT_NAME,
+                artifact_location=f"s3://{os.environ['S3_BUCKET']}/mlflow-artifacts",
+            )
+        mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
+
+        cfg = load_config(DEFAULT_CONFIG_PATH)
+        feature_set = os.environ.get("FEATURE_SET") or cfg.get("active_combo", "unknown")
+        git_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        run_source = "daily_cron" if os.environ.get("GITHUB_ACTIONS") else "local"
+
+        policy = next(s for s in export_result["strategies"] if s["name"] == "RL policy")
+        metrics = policy["metrics"]
+
+        with mlflow.start_run():
+            mlflow.log_param("feature_set", feature_set)
+            mlflow.log_param("git_commit", git_commit)
+            mlflow.log_param("run_source", run_source)
+
+            for key in (
+                "sharpe", "mdd", "cagr", "total_return",
+                "weight_deviation", "avg_turnover", "total_cost",
+            ):
+                mlflow.log_metric(key, metrics[key])
+
+            for name, suffix in _MLFLOW_BENCHMARK_KEY.items():
+                verdict = export_result["verdict_summary"].get(name)
+                if verdict is not None:
+                    mlflow.log_metric(f"pass_rate_{suffix}", verdict["pass_rate"])
+
+            mlflow.log_artifact(json_path)
+    except Exception as e:  # 연결 실패 포함 — daily.yml의 나머지 스텝을 막으면 안 됨.
+        logger.warning("MLflow 기록 실패(무시하고 계속 진행): %s", e)
+        return
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="FE 대시보드용 백테스트 결과 JSON 익스포터")
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH)
@@ -300,6 +373,8 @@ def main() -> None:
     write_export(bundle, args.out)
     print(f"백테스트 export 완료 → {args.out}")
     print(f"  fold {len(bundle['periods'])}개 · 전략 {len(bundle['strategies'])}개 저장")
+
+    _log_to_mlflow(bundle, args.out)
 
     if args.upload_s3:
         url = upload_to_s3(args.out, args.config)
